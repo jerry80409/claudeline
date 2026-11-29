@@ -1,0 +1,211 @@
+# Once a month (and on demand), opens or refreshes a pull request in this fork
+# when fredrikaverpil/claudeline has commits that this branch does not.
+#
+# Jobs:
+#   compare       pins both branch tips and counts missing upstream commits.
+#   test          merges the pinned commits in a scratch checkout and
+#                 runs `mise run go:test`; it never pushes, and runs upstream
+#                 code with a read-only token.
+#   pull-request  opens or refreshes the PR, with the merge and test results
+#                 in its description. It checks out no code.
+#
+# The PR's head is upstream's branch itself, so nothing is pushed to this repo.
+# Sync PRs are never merged automatically: review, then merge with a merge
+# commit. On conflicts, merge locally (see the PR description).
+#
+# Requires: Settings → Actions → General → "Allow GitHub Actions to create and
+# approve pull requests".
+
+name: upstream-sync
+
+on:
+  schedule:
+    - cron: '17 1 1 * *'
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: Upstream branch to compare against
+        default: main
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: fredrikaverpil/claudeline
+  UPSTREAM_REF: ${{ inputs.upstream_ref || 'main' }}
+
+jobs:
+  compare:
+    # Only in the fork: upstream itself has nothing to sync from.
+    if: github.repository == 'jerry80409/claudeline'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      ahead: ${{ steps.compare.outputs.ahead }}
+      base_sha: ${{ steps.compare.outputs.base_sha }}
+      head_sha: ${{ steps.compare.outputs.head_sha }}
+    steps:
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          base_sha=$(gh api "repos/${REPO}/commits/heads/${BASE}" --jq '.sha')
+          head_sha=$(gh api "repos/${UPSTREAM}/commits/heads/${UPSTREAM_REF}" --jq '.sha')
+          [[ "${base_sha}" =~ ^[0-9a-f]{40}$ && "${head_sha}" =~ ^[0-9a-f]{40}$ ]]
+          ahead=$(gh api "repos/${REPO}/compare/${base_sha}...${head_sha}" --jq '.ahead_by')
+          [[ "${ahead}" =~ ^[0-9]+$ ]]
+          echo "${UPSTREAM}@${UPSTREAM_REF} has ${ahead} commit(s) missing from ${BASE}."
+          echo "ahead=${ahead}" >> "${GITHUB_OUTPUT}"
+          echo "base_sha=${base_sha}" >> "${GITHUB_OUTPUT}"
+          echo "head_sha=${head_sha}" >> "${GITHUB_OUTPUT}"
+
+  test:
+    needs: compare
+    if: needs.compare.outputs.ahead != '0'
+    runs-on: ubuntu-latest
+    # Upstream code must not read or populate this branch's Actions caches.
+    cache-mode: none
+    permissions:
+      contents: read
+    outputs:
+      merge: ${{ steps.merge.outputs.result }}
+      test: ${{ steps.test.outputs.result }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.compare.outputs.base_sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - id: merge
+        env:
+          BASE_SHA: ${{ needs.compare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.compare.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${BASE_SHA}"
+          git fetch --no-tags "https://github.com/${UPSTREAM}.git" "${HEAD_SHA}"
+          test "$(git rev-parse FETCH_HEAD)" = "${HEAD_SHA}"
+          if git -c user.name=upstream-sync -c user.email=upstream-sync@invalid \
+            merge --no-edit "${HEAD_SHA}"; then
+            echo "result=clean" >> "${GITHUB_OUTPUT}"
+          else
+            git diff --name-only --diff-filter=U
+            echo "result=conflict" >> "${GITHUB_OUTPUT}"
+          fi
+      - if: steps.merge.outputs.result == 'clean'
+        uses: jdx/mise-action@v5.2.10
+        with:
+          version: 2026.11.10
+          cache: false
+      - id: test
+        env:
+          MERGE: ${{ steps.merge.outputs.result }}
+        run: |
+          set -uo pipefail
+          if [ "${MERGE}" != "clean" ]; then
+            echo "result=skipped" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          # The runner's shell is `bash -e`: test the exit status in the `if`,
+          # so a failing test is reported as "fail" instead of ending the step.
+          if mise run go:test; then result=pass; else result=fail; fi
+          echo "result=${result}" >> "${GITHUB_OUTPUT}"
+
+  pull-request:
+    needs: [compare, test]
+    # Still report when the test job itself broke, so the PR says so.
+    if: always() && needs.compare.result == 'success' && needs.compare.outputs.ahead != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          BASE: ${{ github.ref_name }}
+          AHEAD: ${{ needs.compare.outputs.ahead }}
+          BASE_SHA: ${{ needs.compare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.compare.outputs.head_sha }}
+          MERGE: ${{ needs.test.outputs.merge }}
+          TEST: ${{ needs.test.outputs.test }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          head="${UPSTREAM%%/*}:${UPSTREAM_REF}"
+
+          # Only fixed status text may cross from the untrusted test job.
+          case "${MERGE}/${TEST}" in
+            clean/pass) status="✅ merge clean; test job reported \`go test\` passed" ;;
+            clean/fail) status="❌ merge clean; test job reported \`go test\` **failed**" ;;
+            conflict/*) status="⚠️ **merge conflicts**; tests not run" ;;
+            *)          status="❔ merge or test did not finish; see the run" ;;
+          esac
+
+          title="chore: sync upstream ${UPSTREAM}@${UPSTREAM_REF} (${AHEAD} new commits)"
+          body=$(cat <<EOF
+          ${UPSTREAM}@\`${UPSTREAM_REF}\` has **${AHEAD}** commit(s) that \`${BASE}\` does not.
+
+          **Snapshot check:** ${status} ([run and logs](${RUN_URL}))
+
+          - Base SHA: \`${BASE_SHA}\`
+          - Upstream head SHA: \`${HEAD_SHA}\`
+          - Compared commits: https://github.com/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}
+          - Upstream changelog: https://github.com/${UPSTREAM}/blob/${HEAD_SHA}/CHANGELOG.md
+
+          This result applies only to the SHA pair above. PR branches can move;
+          rerun this workflow if either SHA changes before merging.
+          Upstream code controls the tests and their output. A reported pass is
+          not a security review; review the current diff and required checks.
+
+          Never merged automatically. Review, then merge with a **merge commit**
+          (not squash or rebase), so later syncs only show new upstream commits.
+          On conflicts, decide the resolution and merge locally:
+
+          \`\`\`sh
+          git fetch upstream && git merge upstream/${UPSTREAM_REF} && git push origin ${BASE}
+          \`\`\`
+
+          _Opened by .github/workflows/upstream-sync.yml. Needs Settings → Actions →
+          General → "Allow GitHub Actions to create and approve pull requests"._
+          EOF
+          )
+
+          number=$(gh api "repos/${REPO}/pulls?state=open&base=${BASE}&head=${head}" --jq '.[0].number // empty')
+          # Do not publish a snapshot result for branches that already moved.
+          current_base=$(gh api "repos/${REPO}/commits/heads/${BASE}" --jq '.sha')
+          current_head=$(gh api "repos/${UPSTREAM}/commits/heads/${UPSTREAM_REF}" --jq '.sha')
+          if [ "${current_base}" != "${BASE_SHA}" ] || [ "${current_head}" != "${HEAD_SHA}" ]; then
+            echo '::error::Base or upstream head changed during this run; rerun upstream-sync before updating the PR.'
+            exit 1
+          fi
+          if [ -n "${number}" ]; then
+            gh api -X PATCH "repos/${REPO}/pulls/${number}" -f title="${title}" -f body="${body}" --silent
+            echo "Refreshed #${number}."
+            exit 0
+          fi
+
+          # maintainer_can_modify must be false: the head branch lives in
+          # upstream, where this token cannot grant edit access (HTTP 422).
+          if ! resp=$(gh api "repos/${REPO}/pulls" \
+            -f title="${title}" -f body="${body}" \
+            -f head="${head}" -f base="${BASE}" \
+            -F maintainer_can_modify=false 2>&1); then
+            echo "${resp}"
+            exit 1
+          fi
+          number=$(jq -r '.number' <<<"${resp}")
+          echo "Opened #${number}."
+
+          # Ask the owner for review so the PR lands in their review queue.
+          gh api "repos/${REPO}/pulls/${number}/requested_reviewers" \
+            -f "reviewers[]=${OWNER}" --silent ||
+            echo "::warning::Could not request review from ${OWNER}."
