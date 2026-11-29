@@ -157,6 +157,7 @@ func run(cfg config) error {
 		ContextWindowSize:  data.ContextWindow.ContextWindowSize,
 		CompactWindow:      os.Getenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
 		CompactPctOverride: os.Getenv("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"),
+		EmojiThreshold:     os.Getenv("CLAUDELINE_EMOJI_THRESHOLD"), // fork
 		Exceeds200kTokens:  data.Exceeds200kTokens,
 		CacheMiss:          data.CacheMiss(),
 		PromptCache:        data.PromptCache,

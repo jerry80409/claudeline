@@ -58,6 +58,7 @@ type Params struct {
 	PromptCache      *stdin.PromptCache
 	ShowCost         bool
 	CostUSD          float64
+	EmojiThreshold   string // fork: raw CLAUDELINE_EMOJI_THRESHOLD value
 }
 
 // Build assembles the complete statusline string from all collected data.
@@ -74,25 +75,18 @@ func Build(p Params) string {
 	}
 	warnPct := contextWarnPct(p.CompactWindow, p.ContextWindowSize, p.CompactPctOverride)
 	contextBar := Bar(contextPct, ContextColorFunc(warnPct))
-	if contextPct >= warnPct {
-		contextBar += " ⚠️"
-	}
-	if p.Exceeds200kTokens {
-		contextBar += " 🥵"
-	}
-	if glove := CacheIndicator(p.CacheMiss, p.PromptCache, now); glove != "" {
-		contextBar += " " + glove
-	}
+	// Fork: ⚠️, 🥵 and 🥊 are rendered by decorateGauges (emoji.go).
 
 	// Usage bars.
 	// Aggregate 5h/7d bars come from stdin rate_limits (instant, no network).
 	// Per-model sub-bars and extra usage come from the usage API (when available).
 	var usage5h, usage7d, usageExtra string
+	pct5, pct7 := -1, -1 // fork: aggregate bar percentages for decorateGauges
 
 	// 5-hour bar from stdin.
 	if p.StdinRateLimits != nil && p.StdinRateLimits.FiveHour != nil &&
 		p.StdinRateLimits.FiveHour.UsedPercentage != nil {
-		pct5 := int(math.Round(*p.StdinRateLimits.FiveHour.UsedPercentage))
+		pct5 = int(math.Round(*p.StdinRateLimits.FiveHour.UsedPercentage))
 		usage5h = Bar(pct5, QuotaColor)
 		if reset := ResetTimeUnix(p.StdinRateLimits.FiveHour.ResetsAt, now); reset != "" {
 			usage5h += " (" + reset + ")"
@@ -105,7 +99,7 @@ func Build(p Params) string {
 	// 7-day bar from stdin.
 	if p.StdinRateLimits != nil && p.StdinRateLimits.SevenDay != nil &&
 		p.StdinRateLimits.SevenDay.UsedPercentage != nil {
-		pct7 := int(math.Round(*p.StdinRateLimits.SevenDay.UsedPercentage))
+		pct7 = int(math.Round(*p.StdinRateLimits.SevenDay.UsedPercentage))
 		usage7d = Bar(pct7, QuotaColor)
 		if reset := ResetTimeUnix(p.StdinRateLimits.SevenDay.ResetsAt, now); reset != "" {
 			usage7d += " (" + reset + ")"
@@ -116,7 +110,7 @@ func Build(p Params) string {
 	// plus per-model sub-bars and extra usage.
 	if p.Usage != nil {
 		if usage5h == "" && p.Usage.FiveHour != nil {
-			pct5 := int(math.Round(p.Usage.FiveHour.Utilization))
+			pct5 = int(math.Round(p.Usage.FiveHour.Utilization))
 			usage5h = Bar(pct5, QuotaColor)
 			if reset := ResetTime(p.Usage.FiveHour.ResetsAt, now); reset != "" {
 				usage5h += " (" + reset + ")"
@@ -126,7 +120,7 @@ func Build(p Params) string {
 			}
 		}
 		if usage7d == "" && p.Usage.SevenDay != nil {
-			pct7 := int(math.Round(p.Usage.SevenDay.Utilization))
+			pct7 = int(math.Round(p.Usage.SevenDay.Utilization))
 			usage7d = Bar(pct7, QuotaColor)
 			if reset := ResetTime(p.Usage.SevenDay.ResetsAt, now); reset != "" {
 				usage7d += " (" + reset + ")"
@@ -190,6 +184,17 @@ func Build(p Params) string {
 	if p.ShowCost && p.CostUSD > 0 {
 		costStr = Cost(p.CostUSD)
 	}
+
+	// Fork: emoji prefixes and the context alerts segment (emoji.go).
+	contextBar, usage5h, usage7d = decorateGauges(gaugeInput{
+		threshold:      emojiThreshold(p.EmojiThreshold),
+		contextPct:     contextPct,
+		nearCompaction: contextPct >= warnPct,
+		exceeds200k:    p.Exceeds200kTokens,
+		cacheIndicator: CacheIndicator(p.CacheMiss, p.PromptCache, now),
+		pct5:           pct5,
+		pct7:           pct7,
+	}, contextBar, usage5h, usage7d)
 
 	out := Output(identityFull, contextBar, usage5h, usage7d, costStr, usageExtra, statusStr, updateStr)
 	// Leading reset clears stale ANSI state from previous renders.
