@@ -1,0 +1,89 @@
+# Opens (or refreshes) a pull request in this fork whenever
+# fredrikaverpil/claudeline has commits that main does not.
+#
+# The PR's head is upstream's main branch itself, so nothing is pushed to this
+# repo: the PR follows upstream as it moves, and merging it is the review step.
+# On merge conflicts, merge locally instead:
+#   git fetch upstream && git merge upstream/main && git push origin main
+#
+# A PR opened with the default GITHUB_TOKEN does not start other workflows
+# (such as ci.yml). To get CI on these PRs, add a fine-grained token with
+# "Pull requests: read and write" on this repo as the UPSTREAM_SYNC_TOKEN
+# secret; it is used instead when present.
+
+name: upstream-sync
+
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  pull-request:
+    # Only in the fork: upstream itself has nothing to sync from.
+    if: github.repository == 'jerry80409/claudeline'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+      REPO: ${{ github.repository }}
+      OWNER: ${{ github.repository_owner }}
+      UPSTREAM: fredrikaverpil/claudeline
+      BRANCH: main
+    steps:
+      - name: Open or refresh the upstream pull request
+        run: |
+          set -euo pipefail
+          upstream_owner="${UPSTREAM%%/*}"
+          head="${upstream_owner}:${BRANCH}"
+
+          ahead=$(gh api "repos/${REPO}/compare/${BRANCH}...${head}" --jq '.ahead_by')
+          if [ "${ahead}" -eq 0 ]; then
+            echo "main already contains ${UPSTREAM}@${BRANCH}."
+            exit 0
+          fi
+
+          title="chore: sync upstream ${UPSTREAM} (${ahead} new commits)"
+          compare="https://github.com/${REPO}/compare/${BRANCH}...${head}"
+          body=$(cat <<EOF
+          ${UPSTREAM} has **${ahead}** commit(s) on \`${BRANCH}\` that this fork does not.
+
+          - Compare: ${compare}
+          - Upstream changelog: https://github.com/${UPSTREAM}/blob/${BRANCH}/CHANGELOG.md
+
+          Review, then merge with a **merge commit** (not squash or rebase), so
+          later syncs only show new upstream commits. If GitHub reports
+          conflicts, merge locally:
+
+          \`\`\`sh
+          git fetch upstream && git merge upstream/${BRANCH} && git push origin ${BRANCH}
+          \`\`\`
+
+          _Opened by .github/workflows/upstream-sync.yml._
+          EOF
+          )
+
+          number=$(gh api "repos/${REPO}/pulls?state=open&base=${BRANCH}&head=${head}" --jq '.[0].number // empty')
+          if [ -n "${number}" ]; then
+            gh api -X PATCH "repos/${REPO}/pulls/${number}" -f title="${title}" -f body="${body}" --silent
+            echo "Refreshed #${number}."
+            exit 0
+          fi
+
+          number=$(gh api "repos/${REPO}/pulls" \
+            -f title="${title}" -f body="${body}" \
+            -f head="${head}" -f base="${BRANCH}" --jq '.number')
+          echo "Opened #${number}."
+
+          # Ask the owner for review so the PR lands in their review queue.
+          gh api "repos/${REPO}/pulls/${number}/requested_reviewers" \
+            -f "reviewers[]=${OWNER}" --silent ||
+            echo "::warning::Could not request review from ${OWNER}."
