@@ -63,6 +63,8 @@ jobs:
     needs: compare
     if: needs.compare.outputs.ahead != '0'
     runs-on: ubuntu-latest
+    # Upstream code must not read or populate this branch's Actions caches.
+    cache-mode: none
     permissions:
       contents: read
     outputs:
@@ -89,6 +91,7 @@ jobs:
         uses: jdx/mise-action@v5.2.10
         with:
           version: 2026.11.10
+          cache: false
       - id: test
         env:
           MERGE: ${{ steps.merge.outputs.result }}
