@@ -14,7 +14,9 @@ workflows:
         - 'jdx/mise-action@v5.2.10'
     '.github/workflows/stale.yml':
         - 'actions/stale@v11.0.0'
-    '.github/workflows/upstream-sync.yml': []
+    '.github/workflows/upstream-sync.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'jdx/mise-action@v5.2.10'
     '.github/workflows/verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
 dependencies:
