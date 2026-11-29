@@ -193,9 +193,16 @@ jobs:
             exit 0
           fi
 
-          number=$(gh api "repos/${REPO}/pulls" \
+          # maintainer_can_modify must be false: the head branch lives in
+          # upstream, where this token cannot grant edit access (HTTP 422).
+          if ! resp=$(gh api "repos/${REPO}/pulls" \
             -f title="${title}" -f body="${body}" \
-            -f head="${head}" -f base="${BASE}" --jq '.number')
+            -f head="${head}" -f base="${BASE}" \
+            -F maintainer_can_modify=false 2>&1); then
+            echo "${resp}"
+            exit 1
+          fi
+          number=$(jq -r '.number' <<<"${resp}")
           echo "Opened #${number}."
 
           # Ask the owner for review so the PR lands in their review queue.
