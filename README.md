@@ -294,3 +294,25 @@ Claude Code's own OAuth flow and is used by several third-party projects:
 - [claude-hud usage-api.ts](https://github.com/jarrodwatts/claude-hud/blob/main/src/usage-api.ts)
 
 Because the endpoint is in beta, it may change or break without notice.
+
+## Fork: emoji gauges
+
+This fork decorates the usage bars by default, with no extra flags:
+
+| Bar             | `<=` threshold | `>` threshold |
+| --------------- | -------------- | ------------- |
+| Context window  | `🧠`           | `🫠`          |
+| 5-hour quota    | `🔋`           | `🪫`          |
+| 7-day quota     | `📅`           | `🚨`          |
+
+- The threshold defaults to 50% and can be overridden with
+  `CLAUDELINE_EMOJI_THRESHOLD` (an integer; invalid values fall back to 50).
+- Near auto-compaction the context bar shows `🤯` instead of the `⚠️` suffix.
+- The context alerts (`🥵`, `🥊`, `🥊12m`) move into their own segment in
+  front of the context bar, and the segment is hidden when no alert fires.
+- Emoji follow the bar kind, not its position: when the 5-hour bar is
+  missing, the 7-day bar still gets `📅`/`🚨`, and per-model 7-day sub-bars
+  without an aggregate bar get no emoji.
+
+The fork logic lives in `internal/render/emoji.go`; `render.go` only calls it
+from `Build`, marked with `fork:` comments.
