@@ -2,8 +2,8 @@
 # when fredrikaverpil/claudeline has commits that this branch does not.
 #
 # Jobs:
-#   compare       counts upstream commits missing here.
-#   test          merges upstream into this branch in a scratch checkout and
+#   compare       pins both branch tips and counts missing upstream commits.
+#   test          merges the pinned commits in a scratch checkout and
 #                 runs `mise run go:test`; it never pushes, and runs upstream
 #                 code with a read-only token.
 #   pull-request  opens or refreshes the PR, with the merge and test results
@@ -47,6 +47,8 @@ jobs:
       contents: read
     outputs:
       ahead: ${{ steps.compare.outputs.ahead }}
+      base_sha: ${{ steps.compare.outputs.base_sha }}
+      head_sha: ${{ steps.compare.outputs.head_sha }}
     steps:
       - id: compare
         env:
@@ -55,9 +57,15 @@ jobs:
           BASE: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          ahead=$(gh api "repos/${REPO}/compare/${BASE}...${UPSTREAM%%/*}:${UPSTREAM_REF}" --jq '.ahead_by')
+          base_sha=$(gh api "repos/${REPO}/commits/heads/${BASE}" --jq '.sha')
+          head_sha=$(gh api "repos/${UPSTREAM}/commits/heads/${UPSTREAM_REF}" --jq '.sha')
+          [[ "${base_sha}" =~ ^[0-9a-f]{40}$ && "${head_sha}" =~ ^[0-9a-f]{40}$ ]]
+          ahead=$(gh api "repos/${REPO}/compare/${base_sha}...${head_sha}" --jq '.ahead_by')
+          [[ "${ahead}" =~ ^[0-9]+$ ]]
           echo "${UPSTREAM}@${UPSTREAM_REF} has ${ahead} commit(s) missing from ${BASE}."
           echo "ahead=${ahead}" >> "${GITHUB_OUTPUT}"
+          echo "base_sha=${base_sha}" >> "${GITHUB_OUTPUT}"
+          echo "head_sha=${head_sha}" >> "${GITHUB_OUTPUT}"
 
   test:
     needs: compare
@@ -70,18 +78,23 @@ jobs:
     outputs:
       merge: ${{ steps.merge.outputs.result }}
       test: ${{ steps.test.outputs.result }}
-      log: ${{ steps.test.outputs.log }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          ref: ${{ needs.compare.outputs.base_sha }}
           persist-credentials: false
           fetch-depth: 0
       - id: merge
+        env:
+          BASE_SHA: ${{ needs.compare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.compare.outputs.head_sha }}
         run: |
-          set -uo pipefail
-          git fetch --no-tags "https://github.com/${UPSTREAM}.git" "${UPSTREAM_REF}"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${BASE_SHA}"
+          git fetch --no-tags "https://github.com/${UPSTREAM}.git" "${HEAD_SHA}"
+          test "$(git rev-parse FETCH_HEAD)" = "${HEAD_SHA}"
           if git -c user.name=upstream-sync -c user.email=upstream-sync@invalid \
-            merge --no-edit FETCH_HEAD; then
+            merge --no-edit "${HEAD_SHA}"; then
             echo "result=clean" >> "${GITHUB_OUTPUT}"
           else
             git diff --name-only --diff-filter=U
@@ -101,12 +114,10 @@ jobs:
             echo "result=skipped" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
-          mise run go:test 2>&1 | tee test.log
-          code=${PIPESTATUS[0]}
-          if [ "${code}" -eq 0 ]; then result=pass; else result=fail; fi
+          # The runner's shell is `bash -e`: test the exit status in the `if`,
+          # so a failing test is reported as "fail" instead of ending the step.
+          if mise run go:test; then result=pass; else result=fail; fi
           echo "result=${result}" >> "${GITHUB_OUTPUT}"
-          delim="EOF_$(openssl rand -hex 8)"
-          { echo "log<<${delim}"; tail -n 40 test.log; echo "${delim}"; } >> "${GITHUB_OUTPUT}"
 
   pull-request:
     needs: [compare, test]
@@ -122,18 +133,20 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           BASE: ${{ github.ref_name }}
           AHEAD: ${{ needs.compare.outputs.ahead }}
+          BASE_SHA: ${{ needs.compare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.compare.outputs.head_sha }}
           MERGE: ${{ needs.test.outputs.merge }}
           TEST: ${{ needs.test.outputs.test }}
-          LOG: ${{ needs.test.outputs.log }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           head="${UPSTREAM%%/*}:${UPSTREAM_REF}"
 
+          # Only fixed status text may cross from the untrusted test job.
           case "${MERGE}/${TEST}" in
-            clean/pass) status="✅ merges cleanly into \`${BASE}\`; \`go test\` passed" ;;
-            clean/fail) status="❌ merges cleanly into \`${BASE}\`; \`go test\` **failed**" ;;
-            conflict/*) status="⚠️ **conflicts** with \`${BASE}\`; tests not run" ;;
+            clean/pass) status="✅ merge clean; test job reported \`go test\` passed" ;;
+            clean/fail) status="❌ merge clean; test job reported \`go test\` **failed**" ;;
+            conflict/*) status="⚠️ **merge conflicts**; tests not run" ;;
             *)          status="❔ merge or test did not finish; see the run" ;;
           esac
 
@@ -141,18 +154,17 @@ jobs:
           body=$(cat <<EOF
           ${UPSTREAM}@\`${UPSTREAM_REF}\` has **${AHEAD}** commit(s) that \`${BASE}\` does not.
 
-          **Check:** ${status} ([run](${RUN_URL}))
+          **Snapshot check:** ${status} ([run and logs](${RUN_URL}))
 
-          - Compare: https://github.com/${REPO}/compare/${BASE}...${head}
-          - Upstream changelog: https://github.com/${UPSTREAM}/blob/${UPSTREAM_REF}/CHANGELOG.md
+          - Base SHA: \`${BASE_SHA}\`
+          - Upstream head SHA: \`${HEAD_SHA}\`
+          - Compared commits: https://github.com/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}
+          - Upstream changelog: https://github.com/${UPSTREAM}/blob/${HEAD_SHA}/CHANGELOG.md
 
-          <details><summary>go test output (last 40 lines)</summary>
-
-          \`\`\`text
-          ${LOG:-(not run)}
-          \`\`\`
-
-          </details>
+          This result applies only to the SHA pair above. PR branches can move;
+          rerun this workflow if either SHA changes before merging.
+          Upstream code controls the tests and their output. A reported pass is
+          not a security review; review the current diff and required checks.
 
           Never merged automatically. Review, then merge with a **merge commit**
           (not squash or rebase), so later syncs only show new upstream commits.
@@ -168,6 +180,13 @@ jobs:
           )
 
           number=$(gh api "repos/${REPO}/pulls?state=open&base=${BASE}&head=${head}" --jq '.[0].number // empty')
+          # Do not publish a snapshot result for branches that already moved.
+          current_base=$(gh api "repos/${REPO}/commits/heads/${BASE}" --jq '.sha')
+          current_head=$(gh api "repos/${UPSTREAM}/commits/heads/${UPSTREAM_REF}" --jq '.sha')
+          if [ "${current_base}" != "${BASE_SHA}" ] || [ "${current_head}" != "${HEAD_SHA}" ]; then
+            echo '::error::Base or upstream head changed during this run; rerun upstream-sync before updating the PR.'
+            exit 1
+          fi
           if [ -n "${number}" ]; then
             gh api -X PATCH "repos/${REPO}/pulls/${number}" -f title="${title}" -f body="${body}" --silent
             echo "Refreshed #${number}."
