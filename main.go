@@ -248,9 +248,9 @@ func fetchRemoteData(
 			log.Printf("update: read file: %v", err)
 		}
 		rd.update = resp
-	} else {
-		update.FetchAsync(ctx, currentVersion(), paths.MustCacheFile(configDir, "update.json"), &wg, &rd.update)
 	}
+	// fork: no update check. This fork is built locally from its own clone,
+	// so upstream's latest release says nothing about what to install.
 
 	wg.Wait()
 	return rd
